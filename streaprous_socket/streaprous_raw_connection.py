@@ -150,10 +150,10 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
          src_port  Source port
          dst_port  Destination port
          seq       Sequence number
-         ack_seq   ACK for sequence
+         ack_seq   ACKNOWLEDGEMENT for sequence
          syn=0     SYN flag
-         ack=0     ACK flag
-         fin=0     FIN flag
+         ack=0     ACKNOWLEDGEMENT flag
+         fin=0     FINISH flag
     """
     flags = (ack << 4) + (syn << 1) + fin
     offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
@@ -242,15 +242,72 @@ def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, 
          payload      Payload
 
     """
+    #Type safety check
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
 
     # TODO: Hardcode for fast data pushing
     #       The setting PSH + ACK
     #       need to modify in full schema
     flags = 0x18
+    MSS = 1460
     offset_res = (5 << 4) + 0
     window = 5840
     urg_ptr = 0
     draft_checksum = 0
+    
+    bytes_sent_toal = 0
+    remaining_payload = payload if len(payload) > 0 else b""
+    
+    while True:
+        #Take up to MSS bytes
+        chunk = remaining_payload[:MSS] 
+        remaining_payload = remaining_payload[MSS:]
+        # remainig_payload >1460 -> split again, repeat
+        is_last_chunk = (len (remaining_payload) == 0)
+        current_flags = 0x18 if is_last_chunk else 0x10
+        #Build and send chunk's packet
+        offset_res = 5<<4
+        window = 5840
+        urg_ptr = 0
+        draft_checksum = 0
+        #TCP header
+        tcp_header = struct.pack('!HHLLBBHHH', src_port, dst_port, chunk_seq, ack_seq,
+                                 offset_res, current_flags, window, draft_checksum, urg_ptr
+        )
+        #TCP pseudo header
+        
+        tcp_pseudo_header = struct.pack('!4s4sBBH', socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
+        0, socket.IPPROTO_TCP, tcp_len)
+        tcp_checksum = checksum(tcp_pseudo_header + tcp_header + chunk)
+        
+        #Pack TCP header with Real checksum
+        tcp_header = struct.pack('!HHLLBBHHH',
+        src_port, dst_port, chunk_seq, ack_seq,
+        offset_res, current_flags, window, tcp_checksum, urg_ptr
+    )
+        
+        # IP header
+        ip_header = build_ip_header (scr_ip ,dest_ip, socket.IPPROTO_TCP, 
+        len(tcp_header)+len(chunk))
+        
+        #Combine and send
+        full_packet = (tcp_header+ip_header+chunk)
+        s.sendto(full_packet,(dest_ip,0))
+        
+        
+        
+        
+        #Caculate the sequence number
+        chunk_seq = seq + bytes_sent_so_far
+        #Track the bytes sent
+        bytes_sent_so_far += len(chunk)
+        if is_last_chunk:
+            break
+        
+    
+    
+    
     
     # Build draft header with no checksum
     tcp_header_temp = struct.pack('!HHLLBBHHH',
@@ -773,7 +830,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
     
     Args:
         s: Raw socket
-        conn_info: conn_struct tuple for the connection
+        conn_info: connection_struct tuple for the connection
         payload: Bytes payload to send
     
     Returns:
