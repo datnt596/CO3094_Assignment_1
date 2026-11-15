@@ -26,7 +26,10 @@ import threading
 import time
 import queue
 from collections import namedtuple
-import netifaces
+try:
+    import netifaces
+except ImportError:
+    netifaces = None
 
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
@@ -50,8 +53,9 @@ conn_struct = namedtuple('conn_struct', [
     'server_seq',
     'client_seq',
     'expected_final_ack',
-    'last_activity'
-])
+    'last_activity',
+    'rwnd'  # Dynamic Advertised Window from client
+], defaults=[65535])
 
 
 # Global table to manage multiple connection
@@ -65,12 +69,16 @@ connections_lock = threading.Lock()
 handshake_lock = threading.Lock()
 handshake_in_progress = {}
 
+# Reliability, Window & Chunking constants
+DEFAULT_ADVERTISED_WINDOW = 65535  # Server's advertised receive window (dynamic rwnd)
+MSS = 1400                         # MSS <= 1400B to prevent MTU drop (Subtask 1)
+RTO_TIMEOUT = 1.0                  # Retransmission Timeout in seconds (Subtask 4)
+MAX_RETRIES = 5                    # Maximum retransmission attempts
+
 # Unacknowledged packet queues and reliability settings
 # { client_key: [ {"seq": int, "end_seq": int, "packet": bytes, "timestamp": float, "retries": int} ] }
 unacked_queues = {}
 unacked_lock = threading.Lock()
-RTO_TIMEOUT = 1.0   # Retransmission Timeout in seconds
-MAX_RETRIES = 5     # Maximum retransmission attempts
 
 
 def enqueue_unacked_packet(client_key, seq, length, packet):
@@ -90,32 +98,48 @@ def enqueue_unacked_packet(client_key, seq, length, packet):
 
 
 def acknowledge_packets(client_key, ack_num):
-    """Remove acknowledged packets from the unacked queue (cumulative ACK)."""
+    """Remove acknowledged packets from the unacked queue (cumulative ACK: seq + len <= ack_num)."""
     with unacked_lock:
         if client_key in unacked_queues:
+            before_count = len(unacked_queues[client_key])
             unacked_queues[client_key] = [
                 pkt for pkt in unacked_queues[client_key] if pkt["end_seq"] > ack_num
             ]
+            after_count = len(unacked_queues[client_key])
+            evicted = before_count - after_count
+            if evicted > 0:
+                print(f"[Streap_raw] acknowledge_packets: Evicted {evicted} packet(s) up to ACK={ack_num} for {client_key}")
+
+
+def get_in_flight_bytes(client_key):
+    """Calculate the number of unacknowledged bytes currently in flight for a client."""
+    with unacked_lock:
+        if client_key not in unacked_queues:
+            return 0
+        return sum(pkt["end_seq"] - pkt["seq"] for pkt in unacked_queues[client_key])
 
 
 def check_and_retransmit(s, client_key, dest_ip, rto=RTO_TIMEOUT):
     """Check the unacked queue and retransmit packets that have exceeded the RTO timer."""
     now = time.time()
+    retransmitted = 0
     with unacked_lock:
         if client_key not in unacked_queues:
-            return
+            return 0
         for pkt in unacked_queues[client_key]:
-            if now - pkt["timestamp"] > rto:
+            if now - pkt["timestamp"] >= rto:
                 if pkt["retries"] < MAX_RETRIES:
-                    print(f"[Streap_raw] Retransmitting seq={pkt['seq']} to {dest_ip} (attempt #{pkt['retries'] + 1})")
+                    pkt["retries"] += 1
+                    pkt["timestamp"] = now
+                    print(f"[Streap_raw] Retransmitting seq={pkt['seq']} to {dest_ip} (attempt #{pkt['retries']})")
                     try:
                         s.sendto(pkt["packet"], (dest_ip, 0))
+                        retransmitted += 1
                     except Exception as e:
                         print(f"[Streap_raw] Retransmit failed with error: {e}")
-                    pkt["timestamp"] = now
-                    pkt["retries"] += 1
                 else:
                     print(f"[Streap_raw] Max retries reached for seq={pkt['seq']} to {dest_ip}")
+    return retransmitted
 
 
 # Default raw port listener
@@ -193,7 +217,7 @@ def checksum(msg):
     return ~s & 0xffff
 
 
-def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0):
+def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0, window=DEFAULT_ADVERTISED_WINDOW):
     """Stitches a structurally flawless 20-byte TCP header.
 
     Args:
@@ -206,10 +230,10 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
          syn=0     SYN flag
          ack=0     ACKNOWLEDGEMENT flag
          fin=0     FINISH flag
+         window    Advertised window size (Dynamic rwnd)
     """
     flags = (ack << 4) + (syn << 1) + fin
     offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
-    window = 5840
     urg_ptr = 0
     draft_checksum = 0
 
@@ -226,7 +250,7 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
     )
     
     # Calculate mathematical checksum integer
-    tcp_checksum = checksum(address_header+ tcp_header_temp)
+    tcp_checksum = checksum(address_header + tcp_header_temp)
     
     # Build the final TCP packet
     tcp_header = struct.pack('!HHLLBBHHH',
@@ -281,68 +305,124 @@ def build_ip_header(src_ip, dest_ip, protocol, payload_len):
 
 def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload):
     """
-    Assembles and transmits TCP segment(s), splitting payload into MSS chunks
-    and tracking unacknowledged packets for retransmission.
+    Assembles and transmits TCP segment(s), splitting payload into <= 1400B chunks,
+    enforcing dynamic flow control (rwnd), and tracking unacknowledged packets
+    with RTO timer (1.0s) for reliability.
     """
     # Type safety check
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
 
-    MSS = 1460
+    if not payload:
+        return 0
+
     client_key = (dest_ip, dst_port)
     bytes_sent_total = 0
-    remaining_payload = payload if len(payload) > 0 else b""
+    remaining_payload = payload
+    current_seq = seq
 
-    while True:
-        # 1. Take up to MSS bytes
-        chunk = remaining_payload[:MSS]
-        remaining_payload = remaining_payload[MSS:]
+    packet_queue = get_packet_queue(client_key)
 
-        is_last_chunk = (len(remaining_payload) == 0)
-        # 0x18 = PSH+ACK on the final chunk; 0x10 = ACK on intermediate chunks
-        current_flags = 0x18 if is_last_chunk else 0x10
-        chunk_seq = seq + bytes_sent_total
+    while remaining_payload or get_in_flight_bytes(client_key) > 0:
+        # 1. Fetch current peer advertised window (Dynamic rwnd)
+        with connections_lock:
+            session = connections.get(client_key)
+            peer_rwnd = session.rwnd if (session and hasattr(session, 'rwnd')) else DEFAULT_ADVERTISED_WINDOW
 
-        offset_res = (5 << 4) + 0
-        window = 5840
-        urg_ptr = 0
-        draft_checksum = 0
+        in_flight = get_in_flight_bytes(client_key)
+        usable_window = max(0, peer_rwnd - in_flight)
 
-        # 2. Build draft TCP header with checksum = 0
-        tcp_header_temp = struct.pack('!HHLLBBHHH',
-            src_port, dst_port, chunk_seq, ack_seq,
-            offset_res, current_flags, window, draft_checksum, urg_ptr
-        )
+        # 2. If we have data and usable window permits, transmit next segment
+        if remaining_payload and usable_window > 0:
+            chunk_size = min(MSS, usable_window, len(remaining_payload))
+            chunk = remaining_payload[:chunk_size]
+            remaining_payload = remaining_payload[chunk_size:]
 
-        # 3. Build pseudo-header and calculate TCP checksum
-        tcp_len = len(tcp_header_temp) + len(chunk)
-        pseudo = struct.pack('!4s4sBBH',
-            socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
-            0, socket.IPPROTO_TCP, tcp_len
-        )
-        tcp_checksum = checksum(pseudo + tcp_header_temp + chunk)
+            is_last_chunk = (len(remaining_payload) == 0)
+            # 0x18 = PSH+ACK on the final chunk; 0x10 = ACK on intermediate chunks
+            current_flags = 0x18 if is_last_chunk else 0x10
+            chunk_seq = current_seq
 
-        # 4. Build final TCP header with calculated checksum
-        tcp_header = struct.pack('!HHLLBBHHH',
-            src_port, dst_port, chunk_seq, ack_seq,
-            offset_res, current_flags, window, tcp_checksum, urg_ptr
-        )
+            offset_res = (5 << 4) + 0
+            urg_ptr = 0
+            draft_checksum = 0
 
-        # 5. Build IP header and assemble full packet (IP + TCP + Payload)
-        ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(chunk))
-        full_packet = ip_header + tcp_header + chunk
+            # Build draft TCP header with checksum = 0
+            tcp_header_temp = struct.pack('!HHLLBBHHH',
+                src_port, dst_port, chunk_seq, ack_seq,
+                offset_res, current_flags, DEFAULT_ADVERTISED_WINDOW, draft_checksum, urg_ptr
+            )
 
-        # 6. Transmit packet
-        print(f"[Streap_raw] send_tcp_data_segment: seq={chunk_seq}, ack_seq={ack_seq}, chunk_len={len(chunk)}, flags=0x{current_flags:02x}")
-        s.sendto(full_packet, (dest_ip, 0))
+            # Build pseudo-header and calculate TCP checksum
+            tcp_len = len(tcp_header_temp) + len(chunk)
+            pseudo = struct.pack('!4s4sBBH',
+                socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
+                0, socket.IPPROTO_TCP, tcp_len
+            )
+            tcp_checksum = checksum(pseudo + tcp_header_temp + chunk)
 
-        # 7. Track in unacknowledged queue for reliable retransmission
-        if len(chunk) > 0:
-            enqueue_unacked_packet(client_key, chunk_seq, len(chunk), full_packet)
+            # Build final TCP header with calculated checksum
+            tcp_header = struct.pack('!HHLLBBHHH',
+                src_port, dst_port, chunk_seq, ack_seq,
+                offset_res, current_flags, DEFAULT_ADVERTISED_WINDOW, tcp_checksum, urg_ptr
+            )
 
-        bytes_sent_total += len(chunk)
-        if is_last_chunk:
+            # Build IP header and assemble full packet (IP + TCP + Payload)
+            ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(chunk))
+            full_packet = ip_header + tcp_header + chunk
+
+            # Transmit packet
+            print(f"[Streap_raw] send_tcp_data_segment: seq={chunk_seq}, ack_seq={ack_seq}, chunk_len={len(chunk)}, peer_rwnd={peer_rwnd}, in_flight={in_flight + len(chunk)}, flags=0x{current_flags:02x}")
+            s.sendto(full_packet, (dest_ip, 0))
+
+            # Track in unacknowledged queue for reliable retransmission
+            if len(chunk) > 0:
+                enqueue_unacked_packet(client_key, chunk_seq, len(chunk), full_packet)
+
+            current_seq += len(chunk)
+            bytes_sent_total += len(chunk)
+
+        elif remaining_payload and usable_window == 0:
+            print(f"[Streap_raw] send_tcp_data_segment: Flow control pause: peer_rwnd={peer_rwnd}, in_flight={in_flight}. Waiting for ACK...")
+
+        # 3. Check for ACKs from client (advances window and evicts unacked queue)
+        try:
+            poll_timeout = 0.05 if (remaining_payload and usable_window > 0) else 0.2
+            packet, addr = packet_queue.get(timeout=poll_timeout)
+            ihl = (packet[0] & 0x0F) * 4
+            tcp_packet = packet[ihl:]
+            if len(tcp_packet) >= 20:
+                tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+                pkt_src_port, pkt_dest_port, pkt_seq, pkt_ack, flags = tcph[0], tcph[1], tcph[2], tcph[3], tcph[5]
+                pkt_rwnd = tcph[6]
+                if pkt_src_port == dst_port and pkt_dest_port == src_port:
+                    ack_flag = (flags & 0x10) >> 4
+                    if ack_flag:
+                        print(f"[Streap_raw] send_tcp_data_segment: Received ACK={pkt_ack}, updated rwnd={pkt_rwnd}")
+                        acknowledge_packets(client_key, pkt_ack)
+                        with connections_lock:
+                            if client_key in connections:
+                                connections[client_key] = connections[client_key]._replace(
+                                    rwnd=pkt_rwnd,
+                                    server_seq=max(connections[client_key].server_seq, pkt_ack),
+                                    last_activity=time.time()
+                                )
+        except queue.Empty:
+            pass
+
+        # 4. RTO timer: Retransmit any unacked segments that exceeded RTO_TIMEOUT (1.0s)
+        check_and_retransmit(s, client_key, dest_ip)
+
+        # 5. Check if all sent data has been acknowledged
+        if not remaining_payload and get_in_flight_bytes(client_key) == 0:
+            print(f"[Streap_raw] send_tcp_data_segment: All {bytes_sent_total} bytes successfully sent and acknowledged.")
             break
+
+        # 6. Check if max retries exceeded
+        with unacked_lock:
+            if client_key in unacked_queues and any(pkt["retries"] >= MAX_RETRIES for pkt in unacked_queues[client_key]):
+                print(f"[Streap_raw] send_tcp_data_segment: Max retries exceeded for {client_key}, aborting transmission.")
+                break
 
     return bytes_sent_total
 
@@ -363,6 +443,7 @@ def clean_expired_connections(timeout=60):
                 del connections[k]
                 with unacked_lock:
                     unacked_queues.pop(k, None)
+                remove_packet_queue(k)
 
 
 def create_raw_socket() -> socket.socket:
@@ -485,6 +566,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                 tcph[3],
                 tcph[5],
             )
+            peer_rwnd = tcph[6]
 
             # Bypass non-listen port
             if dest_port != listen_port:
@@ -497,7 +579,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             client_ip = socket.inet_ntoa(packet[12:16])
             client_port = src_port
             client_key = (client_ip, client_port)
-            print(f"\n[Streap_raw] accept: Receiv packet from Client ({client_ip}:{client_port}) (Seq={pkt_seq}, SYN={syn_flag}, ACK={ack_flag})")
+            print(f"\n[Streap_raw] accept: Receiv packet from Client ({client_ip}:{client_port}) (Seq={pkt_seq}, SYN={syn_flag}, ACK={ack_flag}, rwnd={peer_rwnd})")
 
             # Create queue for each connection associated 
             # with tupple client_key=(client_ip, client_port)
@@ -515,7 +597,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         server_seq=2000,
                         client_seq=0,
                         expected_final_ack=0,
-                        last_activity=time.time()
+                        last_activity=time.time(),
+                        rwnd=peer_rwnd
                     )
                 session = connections[client_key]
 
@@ -523,7 +606,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             # Perform 3 handshake step
             # STEP 1: Obtain client SYN 
             if syn_flag == 1 and ack_flag == 0:
-                print(f"\nHandshake1: Received SYN from Client ({client_ip}:{client_port}) (Seq={pkt_seq})")
+                print(f"\nHandshake1: Received SYN from Client ({client_ip}:{client_port}) (Seq={pkt_seq}, rwnd={peer_rwnd})")
 
                 # Quick duplicate handshake check (fast, no heavy operations)
                 with handshake_lock:
@@ -536,7 +619,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                 # Build TCP packet for SYN-ACK
                 next_ack = pkt_seq + 1
                 syn_ack_packet = build_tcp_packet(send_ip, client_ip, listen_port, client_port,
-                                                  seq=server_seq, ack_seq=next_ack, syn=1, ack=1)
+                                                  seq=server_seq, ack_seq=next_ack, syn=1, ack=1,
+                                                  window=DEFAULT_ADVERTISED_WINDOW)
                 ip_header = build_ip_header(send_ip, client_ip, socket.IPPROTO_TCP, len(syn_ack_packet))
                 full_packet = ip_header + syn_ack_packet
 
@@ -558,7 +642,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         server_seq=server_seq,
                         client_seq=pkt_seq,
                         expected_final_ack=server_seq + 1,
-                        last_activity=time.time()
+                        last_activity=time.time(),
+                        rwnd=peer_rwnd
                     )
                     session = connections[client_key]
 
@@ -589,14 +674,15 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         tcph[3],
                         tcph[5],
                     )
+                    peer_rwnd = tcph[6]
 
                     syn_flag = (flags & 0x02) >> 1
                     ack_flag = (flags & 0x10) >> 4
-                    print(f"[Streap_raw] accept: Received packet in handshake wait - SYN={syn_flag}, ACK={ack_flag}, Seq={pkt_seq}, Ack={pkt_ack}")
+                    print(f"[Streap_raw] accept: Received packet in handshake wait - SYN={syn_flag}, ACK={ack_flag}, Seq={pkt_seq}, Ack={pkt_ack}, rwnd={peer_rwnd}")
 
                     # Check if this is the final ACK (ACK only, no SYN)
                     if syn_flag == 0 and ack_flag == 1:
-                        print(f"[Streap_raw] accept: handshake3 Received FIN-ACK from Client (Seq={pkt_seq}, Ack={pkt_ack})")
+                        print(f"[Streap_raw] accept: handshake3 Received FIN-ACK from Client (Seq={pkt_seq}, Ack={pkt_ack}, rwnd={peer_rwnd})")
 
                         with connections_lock:
                             if session.state != "SYN_RCVD":
@@ -613,7 +699,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 server_seq=pkt_ack,
                                 client_seq=pkt_seq,
                                 expected_final_ack=session.expected_final_ack,
-                                last_activity=time.time()
+                                last_activity=time.time(),
+                                rwnd=peer_rwnd
                             )
                             session = connections[client_key]
 
@@ -637,7 +724,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
             # STEP 3 Exception handling: Capture FIN ACK on SYN queue ---
             if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1:
-                print(f"[Streap_raw] accept: handshake3 received Final ACK from Client on SYN queue (Seq={pkt_seq}, Ack={pkt_ack})")
+                print(f"[Streap_raw] accept: handshake3 received Final ACK from Client on SYN queue (Seq={pkt_seq}, Ack={pkt_ack}, rwnd={peer_rwnd})")
                 print(f"[Streap_raw] accept: Fallback - got final ACK on SYN queue for {client_ip}:{client_port}")
 
                 with connections_lock:
@@ -655,7 +742,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         server_seq=pkt_ack,
                         client_seq=pkt_seq,
                         expected_final_ack=session.expected_final_ack,
-                        last_activity=time.time()
+                        last_activity=time.time(),
+                        rwnd=peer_rwnd
                     )
                     session = connections[client_key]
 
@@ -728,6 +816,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 tcph[3],
                 tcph[5],
             )
+            pkt_rwnd = tcph[6]
 
             # Bypass non-listen port
             if dest_port != listen_port:
@@ -743,7 +832,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             fin_flag = (flags & 0x01)
             rst_flag = (flags & 0x04) >> 2
 
-            print(f"[Streap_raw] run_conn_recv: Received packet from {client_ip}:{client_port} (SYN={syn_flag}, ACK={ack_flag}, PSH={psh_flag}, FIN={fin_flag}, RST={rst_flag}, Seq={pkt_seq}, Ack={pkt_ack})")
+            print(f"[Streap_raw] run_conn_recv: Received packet from {client_ip}:{client_port} (SYN={syn_flag}, ACK={ack_flag}, PSH={psh_flag}, FIN={fin_flag}, RST={rst_flag}, Seq={pkt_seq}, Ack={pkt_ack}, rwnd={pkt_rwnd})")
 
             # Process cumulative ACK to remove acknowledged packets from unacked queue
             if ack_flag:
@@ -752,24 +841,59 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             with connections_lock:
                 if client_key not in connections:
                     continue
-                session = connections[client_key]
+                session = connections[client_key]._replace(rwnd=pkt_rwnd, last_activity=time.time())
+                connections[client_key] = session
 
-            # Handle FIN (connection close)
+            # Handle FIN (Passive Close - 4-way termination handshake)
             if fin_flag:
-                print(f"[Streap_raw] Received FIN from {client_ip}:{client_port}")
-                # Send ACK for FIN
+                print(f"[Streap_raw] run_conn_recv: Received FIN from {client_ip}:{client_port} (Passive Close)")
+                # 1. Send ACK for Client's FIN (State -> CLOSE_WAIT)
+                client_fin_ack = pkt_seq + 1
                 ack_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
-                                              seq=session.server_seq, ack_seq=pkt_seq + 1, ack=1)
+                                              seq=session.server_seq, ack_seq=client_fin_ack, ack=1,
+                                              window=DEFAULT_ADVERTISED_WINDOW)
                 ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                 s.sendto(ip_header + ack_packet, (client_ip, 0))
-                
+                print(f"[Streap_raw] run_conn_recv: Sent ACK for client FIN (Ack={client_fin_ack})")
+
+                # 2. Send Server's own FIN+ACK (State -> LAST_ACK)
+                server_fin_seq = session.server_seq
+                fin_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
+                                              seq=server_fin_seq, ack_seq=client_fin_ack, ack=1, fin=1,
+                                              window=DEFAULT_ADVERTISED_WINDOW)
+                ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
+                full_fin_packet = ip_header + fin_packet
+                s.sendto(full_fin_packet, (client_ip, 0))
+                print(f"[Streap_raw] run_conn_recv: Sent Server FIN to {client_ip}:{client_port} (Seq={server_fin_seq}, Ack={client_fin_ack})")
+
+                # Track FIN in unacked queue for RTO reliability
+                enqueue_unacked_packet(client_key, server_fin_seq, 1, full_fin_packet)
+
+                # 3. Wait for Client's final ACK acknowledging server's FIN
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    check_and_retransmit(s, client_key, client_ip)
+                    try:
+                        pkt, _ = packet_queue.get(timeout=0.3)
+                        ihl = (pkt[0] & 0x0F) * 4
+                        tcp_p = pkt[ihl:]
+                        if len(tcp_p) >= 20:
+                            th = struct.unpack('!HHLLBBHHH', tcp_p[:20])
+                            if th[0] == client_port and th[1] == listen_port:
+                                if (th[5] & 0x10) and th[3] >= server_fin_seq + 1:
+                                    print(f"[Streap_raw] run_conn_recv: Received final ACK from {client_ip}:{client_port} (Ack={th[3]}), connection CLOSED")
+                                    acknowledge_packets(client_key, th[3])
+                                    break
+                    except queue.Empty:
+                        check_and_retransmit(s, client_key, client_ip)
+
+                # 4. Graceful resource cleanup
                 with connections_lock:
-                    if client_key in connections:
-                        del connections[client_key]
+                    connections.pop(client_key, None)
                 with unacked_lock:
                     unacked_queues.pop(client_key, None)
-                # Clean up packet queue
                 remove_packet_queue(client_key)
+                print(f"[Streap_raw] run_conn_recv: Connection {client_ip}:{client_port} cleanly terminated.")
                 return b""
 
             # Handle RST (connection reset)
@@ -806,7 +930,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     next_ack = pkt_seq + len(app_payload)
                     
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
-                                                  seq=session.server_seq, ack_seq=next_ack, ack=1)
+                                                  seq=session.server_seq, ack_seq=next_ack, ack=1,
+                                                  window=DEFAULT_ADVERTISED_WINDOW)
                     ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
                     print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
@@ -829,7 +954,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
+                            server_seq=max(session.server_seq, pkt_ack),
+                            rwnd=pkt_rwnd,
                             last_activity=time.time()
                         )
 
@@ -876,8 +1002,9 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         # Update sequence numbers
         with connections_lock:
             if client_key in connections:
-                connections[client_key] = session._replace(
-                    server_seq=session.server_seq + bytes_sent,
+                curr = connections[client_key]
+                connections[client_key] = curr._replace(
+                    server_seq=max(curr.server_seq, session.server_seq + bytes_sent),
                     last_activity=time.time()
                 )
         
@@ -889,30 +1016,159 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
 
 
 def close_connection(s: socket.socket, conn_info: conn_struct):
-    """Close a specific connection by sending FIN and removing from connection table."""
+    """
+    Perform a graceful 4-way TCP disconnection handshake (Active Close).
+    1. Sends FIN-ACK to client (State: FIN_WAIT_1).
+    2. Waits for client ACK acknowledging server FIN (State: FIN_WAIT_2).
+    3. Waits for client FIN (or simultaneous FIN-ACK).
+    4. Sends final ACK acknowledging client FIN (State: TIME_WAIT / CLOSED).
+    Cleans up all connection state, queues, and resources.
+    """
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
     client_key = (client_ip, client_port)
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
-    
+
+    with connections_lock:
+        if client_key not in connections:
+            print(f"[Streap_raw] close_connection: Connection already closed for {client_ip}:{client_port}")
+            with unacked_lock:
+                unacked_queues.pop(client_key, None)
+            remove_packet_queue(client_key)
+            return
+        session = connections[client_key]
+        if session.state == "CLOSED":
+            connections.pop(client_key, None)
+            with unacked_lock:
+                unacked_queues.pop(client_key, None)
+            remove_packet_queue(client_key)
+            return
+
+    packet_queue = get_packet_queue(client_key)
+
+    # If client already sent FIN (State: CLOSE_WAIT), server sends FIN+ACK and waits for final ACK (LAST_ACK)
+    if session.state == "CLOSE_WAIT":
+        server_fin_seq = session.server_seq
+        client_fin_ack = session.client_seq
+        fin_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
+                                      seq=server_fin_seq, ack_seq=client_fin_ack, ack=1, fin=1,
+                                      window=DEFAULT_ADVERTISED_WINDOW)
+        ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
+        full_fin = ip_header + fin_packet
+        s.sendto(full_fin, (client_ip, 0))
+        print(f"[Streap_raw] close_connection: Sent Server FIN to {client_ip}:{client_port} (Seq={server_fin_seq}, Ack={client_fin_ack})")
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            try:
+                pkt, _ = packet_queue.get(timeout=0.3)
+                ihl = (pkt[0] & 0x0F) * 4
+                tcp_p = pkt[ihl:]
+                if len(tcp_p) >= 20:
+                    th = struct.unpack('!HHLLBBHHH', tcp_p[:20])
+                    if th[0] == client_port and th[1] == listen_port:
+                        if (th[5] & 0x10) and th[3] >= server_fin_seq + 1:
+                            print(f"[Streap_raw] close_connection: Received final ACK from {client_ip}:{client_port} (Ack={th[3]})")
+                            break
+            except queue.Empty:
+                pass
+
+        with connections_lock:
+            connections.pop(client_key, None)
+        with unacked_lock:
+            unacked_queues.pop(client_key, None)
+        remove_packet_queue(client_key)
+        print(f"[Streap_raw] close_connection: Passive close completed cleanly for {client_ip}:{client_port}")
+        return
+
+    # Standard Active Close:
+    # Step 1: Send Server FIN+ACK (State -> FIN_WAIT_1)
+    fin_seq = session.server_seq
+    fin_ack = session.client_seq
+    fin_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
+                                  seq=fin_seq, ack_seq=fin_ack, ack=1, fin=1,
+                                  window=DEFAULT_ADVERTISED_WINDOW)
+    ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
+    full_fin_packet = ip_header + fin_packet
+
+    s.sendto(full_fin_packet, (client_ip, 0))
+    print(f"[Streap_raw] close_connection: Step 1 Sent FIN to {client_ip}:{client_port} (Seq={fin_seq}, Ack={fin_ack})")
+
+    # Track FIN in unacked queue for RTO reliability (FIN occupies 1 seq)
+    enqueue_unacked_packet(client_key, fin_seq, 1, full_fin_packet)
+
     with connections_lock:
         if client_key in connections:
-            session = connections[client_key]
-            # Send FIN packet
-            fin_packet = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
-                                          seq=session.server_seq, ack_seq=session.client_seq, ack=1, fin=1)
-            ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(fin_packet))
-            s.sendto(ip_header + fin_packet, (client_ip, 0))
-            print(f"[Streap_raw] run_conn_send: Send FIN to {client_ip}:{client_port}")
-            del connections[client_key]
+            connections[client_key] = session._replace(
+                state="FIN_WAIT_1",
+                server_seq=fin_seq + 1,
+                last_activity=time.time()
+            )
 
-    # Clean up unacknowledged packet queue
+    # Steps 2 & 3: Wait for Client's ACK (FIN_WAIT_2) and Client's FIN (TIME_WAIT/CLOSED)
+    fin_acked = False
+    peer_fin_received = False
+    deadline = time.time() + 3.0
+
+    while time.time() < deadline:
+        # Check RTO for FIN segment
+        check_and_retransmit(s, client_key, client_ip)
+
+        try:
+            packet, addr = packet_queue.get(timeout=0.3)
+        except queue.Empty:
+            check_and_retransmit(s, client_key, client_ip)
+            continue
+
+        ihl = (packet[0] & 0x0F) * 4
+        tcp_packet = packet[ihl:]
+        if len(tcp_packet) < 20:
+            continue
+
+        tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+        src_p, dst_p, pkt_seq, pkt_ack, flags = tcph[0], tcph[1], tcph[2], tcph[3], tcph[5]
+        if src_p != client_port or dst_p != listen_port:
+            continue
+
+        ack_flag = (flags & 0x10) >> 4
+        fin_flag = (flags & 0x01)
+        rst_flag = (flags & 0x04) >> 2
+
+        if rst_flag:
+            print(f"[Streap_raw] close_connection: Received RST from {client_ip}:{client_port}, resetting")
+            break
+
+        # Step 2: Client ACKs server's FIN
+        if ack_flag and pkt_ack >= fin_seq + 1:
+            fin_acked = True
+            acknowledge_packets(client_key, pkt_ack)
+            print(f"[Streap_raw] close_connection: Step 2 Received ACK for FIN from {client_ip}:{client_port} (Ack={pkt_ack})")
+
+        # Step 3: Client sends FIN
+        if fin_flag:
+            peer_fin_received = True
+            print(f"[Streap_raw] close_connection: Step 3 Received FIN from {client_ip}:{client_port} (Seq={pkt_seq})")
+            # Step 4: Send final ACK for Client's FIN
+            final_ack = pkt_seq + 1
+            ack_pkt = build_tcp_packet(listen_ip, client_ip, listen_port, client_port,
+                                        seq=fin_seq + 1, ack_seq=final_ack, ack=1,
+                                        window=DEFAULT_ADVERTISED_WINDOW)
+            ip_h = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(ack_pkt))
+            s.sendto(ip_h + ack_pkt, (client_ip, 0))
+            print(f"[Streap_raw] close_connection: Step 4 Sent final ACK to {client_ip}:{client_port} (Ack={final_ack})")
+
+        if fin_acked and peer_fin_received:
+            print(f"[Streap_raw] close_connection: 4-way termination handshake completed successfully for {client_ip}:{client_port}")
+            break
+
+    # Graceful resource cleanup
+    with connections_lock:
+        connections.pop(client_key, None)
     with unacked_lock:
         unacked_queues.pop(client_key, None)
-
-    # Clean up packet queue
     remove_packet_queue(client_key)
+    print(f"[Streap_raw] close_connection: Resources cleanly freed for {client_ip}:{client_port}")
 
 
 def close_all_connections():
