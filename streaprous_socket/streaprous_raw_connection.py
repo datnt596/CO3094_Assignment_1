@@ -77,17 +77,16 @@ MAX_RETRIES = 5                    # after this many retransmits we give up on t
 SEND_STALL_TIMEOUT = 10.0          # how long send can wait for the window to open again
 SEQ_MOD = 1 << 32                  # seq/ack are 32 bit, they wrap around
 
-# Congestion control (Tahoe/Reno like)
+# Congestion control (simple Tahoe)
 INIT_CWND = MSS                    # slow start from 1 MSS
 INIT_SSTHRESH = 64 * 1024
-DUP_ACK_THRESHOLD = 3              # 3 dup ACKs -> fast retransmit
 
 # Unacked segments per connection, oldest first
 # { client_key: [ {"seq": int, "end_seq": int, "packet": bytes, "timestamp": float, "retries": int} ] }
 unacked_queues = {}
 unacked_lock = threading.Lock()    # cong_state uses this lock too
 
-# { client_key: {"cwnd": int, "ssthresh": int, "dup_acks": int} }
+# { client_key: {"cwnd": int, "ssthresh": int} }
 cong_state = {}
 
 # while send is waiting for ACKs it reads the connection queue itself,
@@ -96,19 +95,11 @@ pending_packets = {}
 pending_lock = threading.Lock()
 
 
-def seq_diff(a, b):
-    """Signed distance a - b of two 32-bit seq numbers (works across wrap around)."""
-    d = (a - b) % SEQ_MOD
-    if d >= (1 << 31):
-        d -= SEQ_MOD
-    return d
-
-
 def _get_cc(client_key):
     # need unacked_lock held when calling this
     st = cong_state.get(client_key)
     if st is None:
-        st = {"cwnd": INIT_CWND, "ssthresh": INIT_SSTHRESH, "dup_acks": 0}
+        st = {"cwnd": INIT_CWND, "ssthresh": INIT_SSTHRESH}
         cong_state[client_key] = st
     return st
 
@@ -156,15 +147,11 @@ def enqueue_unacked_packet(client_key, seq, length, packet):
         })
 
 
-def acknowledge_packets(client_key, ack_num, s=None, pure_ack=False):
+def acknowledge_packets(client_key, ack_num):
     """Remove acknowledged packets from the unacked queue (cumulative ACK: seq + len <= ack_num).
-
-    Also does the congestion control part:
-      - new ACK -> grow cwnd (slow start or congestion avoidance)
-      - 3 duplicate pure ACKs -> fast retransmit oldest segment, cwnd = ssthresh = flight/2
+    New ACK also grows cwnd (slow start or congestion avoidance).
     Returns number of segments removed.
     """
-    fast_rtx = None
     with unacked_lock:
         q = unacked_queues.get(client_key)
         if not q:
@@ -175,7 +162,6 @@ def acknowledge_packets(client_key, ack_num, s=None, pure_ack=False):
         cc = _get_cc(client_key)
 
         if evicted > 0:
-            cc["dup_acks"] = 0
             if cc["cwnd"] < cc["ssthresh"]:
                 # slow start, +1 MSS for every acked segment (so it doubles each RTT)
                 cc["cwnd"] += MSS * evicted
@@ -183,22 +169,6 @@ def acknowledge_packets(client_key, ack_num, s=None, pure_ack=False):
                 # congestion avoidance, roughly +1 MSS each RTT
                 cc["cwnd"] += max(1, MSS * MSS // cc["cwnd"])
             print(f"[Streap_raw] acknowledge_packets: Evicted {evicted} packet(s) up to ACK={ack_num} for {client_key} (cwnd={cc['cwnd']}, ssthresh={cc['ssthresh']})")
-        elif pure_ack and keep and ack_num == keep[0]["seq"]:
-            # peer is still asking for the same byte -> duplicate ACK
-            cc["dup_acks"] += 1
-            if cc["dup_acks"] == DUP_ACK_THRESHOLD:
-                flight = sum(p["end_seq"] - p["seq"] for p in keep)
-                cc["ssthresh"] = max(flight // 2, 2 * MSS)
-                cc["cwnd"] = cc["ssthresh"]   # multiplicative decrease
-                fast_rtx = keep[0]
-                fast_rtx["timestamp"] = time.time()
-                print(f"[Streap_raw] acknowledge_packets: {DUP_ACK_THRESHOLD} dup ACKs for {ack_num}, fast retransmit (cwnd={cc['cwnd']}, ssthresh={cc['ssthresh']})")
-
-    if fast_rtx is not None and s is not None:
-        try:
-            s.sendto(fast_rtx["packet"], (client_key[0], 0))
-        except Exception as e:
-            print(f"[Streap_raw] Fast retransmit failed with error: {e}")
     return evicted
 
 
@@ -241,7 +211,6 @@ def check_and_retransmit(s, client_key, dest_ip, rto=RTO_TIMEOUT):
             flight = sum(p["end_seq"] - p["seq"] for p in q)
             cc["ssthresh"] = max(flight // 2, 2 * MSS)
             cc["cwnd"] = INIT_CWND
-            cc["dup_acks"] = 0
             print(f"[Streap_raw] Timeout -> cwnd={cc['cwnd']}, ssthresh={cc['ssthresh']}")
 
     # must be outside unacked_lock, abort takes connections_lock first
@@ -479,8 +448,7 @@ def _wait_for_ack(s, client_key, packet_queue, client_port, listen_port, timeout
     moved = False
 
     if flags & 0x10:
-        pure = not has_data and not other_flags
-        moved = acknowledge_packets(client_key, tcph[3], s=s, pure_ack=pure) > 0
+        moved = acknowledge_packets(client_key, tcph[3]) > 0
         with connections_lock:
             if client_key in connections:
                 old = connections[client_key]
@@ -1003,8 +971,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
 
             # Process cumulative ACK to remove acknowledged packets from unacked queue
             if ack_flag:
-                pure = not has_data and not (syn_flag or fin_flag or rst_flag)
-                acknowledge_packets(client_key, pkt_ack, s=s, pure_ack=pure)
+                acknowledge_packets(client_key, pkt_ack)
 
             with connections_lock:
                 if client_key not in connections:
@@ -1084,11 +1051,10 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 if len(app_payload) > 0:
                     # check the segment is the one we expect (client_seq = next byte we want)
                     expected = session.client_seq
-                    already_have = seq_diff(expected, pkt_seq)
-                    if already_have < 0 or already_have >= len(app_payload):
-                        # < 0  : segment from the future, something before it got lost
-                        # >= len: old duplicate, client retransmitted because our ACK was lost/late
-                        # dont give it to the app again, just ACK what we really have
+                    if pkt_seq != expected:
+                        # old duplicate (client retransmitted, our ACK was lost/late)
+                        # or segment from the future (something before it got lost)
+                        # dont give it to the app, just ACK what we really have
                         print(f"[Streap_raw] Out of order / duplicate segment from {client_ip}:{client_port} (Seq={pkt_seq}, expected={expected}), re-ACK {expected}")
                         dup_ack = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
                                                    seq=session.server_seq, ack_seq=expected, ack=1,
@@ -1096,9 +1062,6 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                         ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(dup_ack))
                         s.sendto(ip_header + dup_ack, (client_ip, 0))
                         continue
-                    if already_have > 0:
-                        # overlaps with bytes we got before, only keep the new part
-                        app_payload = app_payload[already_have:]
 
                     print(f"[Streap_raw] Received {len(app_payload)} bytes of data from {client_ip}:{client_port}")
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
