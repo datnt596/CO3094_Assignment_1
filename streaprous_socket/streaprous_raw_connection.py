@@ -65,6 +65,58 @@ connections_lock = threading.Lock()
 handshake_lock = threading.Lock()
 handshake_in_progress = {}
 
+# Unacknowledged packet queues and reliability settings
+# { client_key: [ {"seq": int, "end_seq": int, "packet": bytes, "timestamp": float, "retries": int} ] }
+unacked_queues = {}
+unacked_lock = threading.Lock()
+RTO_TIMEOUT = 1.0   # Retransmission Timeout in seconds
+MAX_RETRIES = 5     # Maximum retransmission attempts
+
+
+def enqueue_unacked_packet(client_key, seq, length, packet):
+    """Track a sent TCP segment in the unacknowledged queue until acknowledged."""
+    if length <= 0:
+        return
+    with unacked_lock:
+        if client_key not in unacked_queues:
+            unacked_queues[client_key] = []
+        unacked_queues[client_key].append({
+            "seq": seq,
+            "end_seq": seq + length,
+            "packet": packet,
+            "timestamp": time.time(),
+            "retries": 0
+        })
+
+
+def acknowledge_packets(client_key, ack_num):
+    """Remove acknowledged packets from the unacked queue (cumulative ACK)."""
+    with unacked_lock:
+        if client_key in unacked_queues:
+            unacked_queues[client_key] = [
+                pkt for pkt in unacked_queues[client_key] if pkt["end_seq"] > ack_num
+            ]
+
+
+def check_and_retransmit(s, client_key, dest_ip, rto=RTO_TIMEOUT):
+    """Check the unacked queue and retransmit packets that have exceeded the RTO timer."""
+    now = time.time()
+    with unacked_lock:
+        if client_key not in unacked_queues:
+            return
+        for pkt in unacked_queues[client_key]:
+            if now - pkt["timestamp"] > rto:
+                if pkt["retries"] < MAX_RETRIES:
+                    print(f"[Streap_raw] Retransmitting seq={pkt['seq']} to {dest_ip} (attempt #{pkt['retries'] + 1})")
+                    try:
+                        s.sendto(pkt["packet"], (dest_ip, 0))
+                    except Exception as e:
+                        print(f"[Streap_raw] Retransmit failed with error: {e}")
+                    pkt["timestamp"] = now
+                    pkt["retries"] += 1
+                else:
+                    print(f"[Streap_raw] Max retries reached for seq={pkt['seq']} to {dest_ip}")
+
 
 # Default raw port listener
 DEFAULT_LISTEN_IP = "0.0.0.0"
@@ -228,120 +280,71 @@ def build_ip_header(src_ip, dest_ip, protocol, payload_len):
 
 
 def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload):
-    """Assembles and transmits a single TCP segment containing data payload.
-
-    Args:
-         src_ip       Source IP address
-         dest_ip      Destination IP address
-         src_port     Source port
-         dst_port     Destination port
-         seq          Sequence number
-         ack_seq      ACK for sequence
-         syn          SYN flag
-         ack          ACK flag
-         payload      Payload
-
     """
-    #Type safety check
+    Assembles and transmits TCP segment(s), splitting payload into MSS chunks
+    and tracking unacknowledged packets for retransmission.
+    """
+    # Type safety check
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
 
-    # TODO: Hardcode for fast data pushing
-    #       The setting PSH + ACK
-    #       need to modify in full schema
-    flags = 0x18
     MSS = 1460
-    offset_res = (5 << 4) + 0
-    window = 5840
-    urg_ptr = 0
-    draft_checksum = 0
-    
-    bytes_sent_toal = 0
+    client_key = (dest_ip, dst_port)
+    bytes_sent_total = 0
     remaining_payload = payload if len(payload) > 0 else b""
-    
+
     while True:
-        #Take up to MSS bytes
-        chunk = remaining_payload[:MSS] 
+        # 1. Take up to MSS bytes
+        chunk = remaining_payload[:MSS]
         remaining_payload = remaining_payload[MSS:]
-        # remainig_payload >1460 -> split again, repeat
-        is_last_chunk = (len (remaining_payload) == 0)
+
+        is_last_chunk = (len(remaining_payload) == 0)
+        # 0x18 = PSH+ACK on the final chunk; 0x10 = ACK on intermediate chunks
         current_flags = 0x18 if is_last_chunk else 0x10
-        #Build and send chunk's packet
-        offset_res = 5<<4
+        chunk_seq = seq + bytes_sent_total
+
+        offset_res = (5 << 4) + 0
         window = 5840
         urg_ptr = 0
         draft_checksum = 0
-        #TCP header
-        tcp_header = struct.pack('!HHLLBBHHH', src_port, dst_port, chunk_seq, ack_seq,
-                                 offset_res, current_flags, window, draft_checksum, urg_ptr
+
+        # 2. Build draft TCP header with checksum = 0
+        tcp_header_temp = struct.pack('!HHLLBBHHH',
+            src_port, dst_port, chunk_seq, ack_seq,
+            offset_res, current_flags, window, draft_checksum, urg_ptr
         )
-        #TCP pseudo header
-        
-        tcp_pseudo_header = struct.pack('!4s4sBBH', socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
-        0, socket.IPPROTO_TCP, tcp_len)
-        tcp_checksum = checksum(tcp_pseudo_header + tcp_header + chunk)
-        
-        #Pack TCP header with Real checksum
+
+        # 3. Build pseudo-header and calculate TCP checksum
+        tcp_len = len(tcp_header_temp) + len(chunk)
+        pseudo = struct.pack('!4s4sBBH',
+            socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
+            0, socket.IPPROTO_TCP, tcp_len
+        )
+        tcp_checksum = checksum(pseudo + tcp_header_temp + chunk)
+
+        # 4. Build final TCP header with calculated checksum
         tcp_header = struct.pack('!HHLLBBHHH',
-        src_port, dst_port, chunk_seq, ack_seq,
-        offset_res, current_flags, window, tcp_checksum, urg_ptr
-    )
-        
-        # IP header
-        ip_header = build_ip_header (scr_ip ,dest_ip, socket.IPPROTO_TCP, 
-        len(tcp_header)+len(chunk))
-        
-        #Combine and send
-        full_packet = (tcp_header+ip_header+chunk)
-        s.sendto(full_packet,(dest_ip,0))
-        
-        
-        
-        
-        #Caculate the sequence number
-        chunk_seq = seq + bytes_sent_so_far
-        #Track the bytes sent
-        bytes_sent_so_far += len(chunk)
+            src_port, dst_port, chunk_seq, ack_seq,
+            offset_res, current_flags, window, tcp_checksum, urg_ptr
+        )
+
+        # 5. Build IP header and assemble full packet (IP + TCP + Payload)
+        ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(chunk))
+        full_packet = ip_header + tcp_header + chunk
+
+        # 6. Transmit packet
+        print(f"[Streap_raw] send_tcp_data_segment: seq={chunk_seq}, ack_seq={ack_seq}, chunk_len={len(chunk)}, flags=0x{current_flags:02x}")
+        s.sendto(full_packet, (dest_ip, 0))
+
+        # 7. Track in unacknowledged queue for reliable retransmission
+        if len(chunk) > 0:
+            enqueue_unacked_packet(client_key, chunk_seq, len(chunk), full_packet)
+
+        bytes_sent_total += len(chunk)
         if is_last_chunk:
             break
-        
-    
-    
-    
-    
-    # Build draft header with no checksum
-    tcp_header_temp = struct.pack('!HHLLBBHHH',
-        src_port, dst_port, seq, ack_seq,
-        offset_res, flags, window, draft_checksum, urg_ptr
-    )
-    
-    tcp_len = len(tcp_header_temp) + len(payload)
-    pseudo = struct.pack('!4s4sBBH',
-        socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
-        0, socket.IPPROTO_TCP, tcp_len
-    )
 
-    # Calculate the checksum    
-    tcp_checksum = checksum(pseudo + tcp_header_temp + payload)
-
-    # Build the full TCP packet header    
-    tcp_header = struct.pack('!HHLLBBHHH',
-        src_port, dst_port, seq, ack_seq,
-        offset_res, flags, window, tcp_checksum, urg_ptr
-    )
-
-    # Build the full IP packet header     
-    ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(payload))
-
-    # Build the full packet header     
-    full_packet = ip_header + tcp_header + payload
-
-    # Send packet
-    print(f"[Streap_raw] send_tcp_data_segment: seq={seq}, ack_seq={ack_seq}, payload_len={len(payload)}, flags=0x{flags:02x}")
-    print(f"[Streap_raw] send_tcp_data_segment: TCP header seq={seq}, ack_seq={ack_seq}, flags=0x{flags:02x}")
-    s.sendto(full_packet, (dest_ip, 0))
-    
-    return len(payload)
+    return bytes_sent_total
 
 
 def clean_expired_connections(timeout=60):
@@ -358,6 +361,8 @@ def clean_expired_connections(timeout=60):
             for k in expired:
                 print(f"[Streap_raw] clean_expired_connections: Session [{k[0]}:{k[1]}] Connection timed out ({timeout}s inactivity). Remove connection.")
                 del connections[k]
+                with unacked_lock:
+                    unacked_queues.pop(k, None)
 
 
 def create_raw_socket() -> socket.socket:
@@ -697,10 +702,14 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     
     try:
         while True:
+            # Check for packets needing retransmission
+            check_and_retransmit(s, client_key, client_ip)
+
             # Get packet from the dispatcher queue instead of reading directly from socket
             try:
-                packet, addr = packet_queue.get(timeout=1.0)
+                packet, addr = packet_queue.get(timeout=0.5)
             except queue.Empty:
+                check_and_retransmit(s, client_key, client_ip)
                 continue
 
             # Extract IP Header Length
@@ -736,6 +745,10 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
 
             print(f"[Streap_raw] run_conn_recv: Received packet from {client_ip}:{client_port} (SYN={syn_flag}, ACK={ack_flag}, PSH={psh_flag}, FIN={fin_flag}, RST={rst_flag}, Seq={pkt_seq}, Ack={pkt_ack})")
 
+            # Process cumulative ACK to remove acknowledged packets from unacked queue
+            if ack_flag:
+                acknowledge_packets(client_key, pkt_ack)
+
             with connections_lock:
                 if client_key not in connections:
                     continue
@@ -753,6 +766,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         del connections[client_key]
+                with unacked_lock:
+                    unacked_queues.pop(client_key, None)
                 # Clean up packet queue
                 remove_packet_queue(client_key)
                 return b""
@@ -763,6 +778,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         del connections[client_key]
+                with unacked_lock:
+                    unacked_queues.pop(client_key, None)
                 # Clean up packet queue
                 remove_packet_queue(client_key)
                 return b""
@@ -889,7 +906,11 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
             s.sendto(ip_header + fin_packet, (client_ip, 0))
             print(f"[Streap_raw] run_conn_send: Send FIN to {client_ip}:{client_port}")
             del connections[client_key]
-    
+
+    # Clean up unacknowledged packet queue
+    with unacked_lock:
+        unacked_queues.pop(client_key, None)
+
     # Clean up packet queue
     remove_packet_queue(client_key)
 
@@ -898,3 +919,5 @@ def close_all_connections():
     """Close all connections and clean up."""
     with connections_lock:
         connections.clear()
+    with unacked_lock:
+        unacked_queues.clear()
