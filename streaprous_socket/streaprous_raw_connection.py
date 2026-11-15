@@ -142,6 +142,27 @@ def check_and_retransmit(s, client_key, dest_ip, rto=RTO_TIMEOUT):
     return retransmitted
 
 
+_rto_thread = None
+_rto_thread_lock = threading.Lock()
+
+def start_retransmission_thread(s):
+    """Start background thread to periodically check and retransmit timed-out segments (RTO=1.0s)."""
+    global _rto_thread
+    with _rto_thread_lock:
+        if _rto_thread is not None and _rto_thread.is_alive():
+            return
+        def _rto_worker():
+            while True:
+                time.sleep(0.2)
+                with connections_lock:
+                    keys = list(connections.keys())
+                for client_key in keys:
+                    dest_ip = client_key[0]
+                    check_and_retransmit(s, client_key, dest_ip)
+        _rto_thread = threading.Thread(target=_rto_worker, daemon=True, name="retransmit-worker")
+        _rto_thread.start()
+
+
 # Default raw port listener
 DEFAULT_LISTEN_IP = "0.0.0.0"
 DEFAULT_LISTEN_PORT = 22239
@@ -305,124 +326,76 @@ def build_ip_header(src_ip, dest_ip, protocol, payload_len):
 
 def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload):
     """
-    Assembles and transmits TCP segment(s), splitting payload into <= 1400B chunks,
-    enforcing dynamic flow control (rwnd), and tracking unacknowledged packets
-    with RTO timer (1.0s) for reliability.
+    Assembles and transmits TCP segment(s), splitting payload into MSS chunks
+    and tracking unacknowledged packets for retransmission.
     """
     # Type safety check
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
 
-    if not payload:
-        return 0
-
+    MSS = 1400  # <= 1400B to prevent MTU drop (Subtask 1)
     client_key = (dest_ip, dst_port)
     bytes_sent_total = 0
-    remaining_payload = payload
-    current_seq = seq
+    remaining_payload = payload if len(payload) > 0 else b""
 
-    packet_queue = get_packet_queue(client_key)
+    # Dynamic Advertised Window (Subtask 5)
+    with connections_lock:
+        session = connections.get(client_key)
+        peer_rwnd = session.rwnd if (session and hasattr(session, 'rwnd')) else DEFAULT_ADVERTISED_WINDOW
 
-    while remaining_payload or get_in_flight_bytes(client_key) > 0:
-        # 1. Fetch current peer advertised window (Dynamic rwnd)
-        with connections_lock:
-            session = connections.get(client_key)
-            peer_rwnd = session.rwnd if (session and hasattr(session, 'rwnd')) else DEFAULT_ADVERTISED_WINDOW
+    start_retransmission_thread(s)
 
-        in_flight = get_in_flight_bytes(client_key)
-        usable_window = max(0, peer_rwnd - in_flight)
+    while True:
+        # 1. Take up to MSS bytes (capped by peer_rwnd if receiver buffer is smaller)
+        chunk_limit = min(MSS, peer_rwnd) if peer_rwnd > 0 else MSS
+        chunk = remaining_payload[:chunk_limit]
+        remaining_payload = remaining_payload[chunk_limit:]
 
-        # 2. If we have data and usable window permits, transmit next segment
-        if remaining_payload and usable_window > 0:
-            chunk_size = min(MSS, usable_window, len(remaining_payload))
-            chunk = remaining_payload[:chunk_size]
-            remaining_payload = remaining_payload[chunk_size:]
+        is_last_chunk = (len(remaining_payload) == 0)
+        # 0x18 = PSH+ACK on the final chunk; 0x10 = ACK on intermediate chunks
+        current_flags = 0x18 if is_last_chunk else 0x10
+        chunk_seq = seq + bytes_sent_total
 
-            is_last_chunk = (len(remaining_payload) == 0)
-            # 0x18 = PSH+ACK on the final chunk; 0x10 = ACK on intermediate chunks
-            current_flags = 0x18 if is_last_chunk else 0x10
-            chunk_seq = current_seq
+        offset_res = (5 << 4) + 0
+        window = DEFAULT_ADVERTISED_WINDOW
+        urg_ptr = 0
+        draft_checksum = 0
 
-            offset_res = (5 << 4) + 0
-            urg_ptr = 0
-            draft_checksum = 0
+        # 2. Build draft TCP header with checksum = 0
+        tcp_header_temp = struct.pack('!HHLLBBHHH',
+            src_port, dst_port, chunk_seq, ack_seq,
+            offset_res, current_flags, window, draft_checksum, urg_ptr
+        )
 
-            # Build draft TCP header with checksum = 0
-            tcp_header_temp = struct.pack('!HHLLBBHHH',
-                src_port, dst_port, chunk_seq, ack_seq,
-                offset_res, current_flags, DEFAULT_ADVERTISED_WINDOW, draft_checksum, urg_ptr
-            )
+        # 3. Build pseudo-header and calculate TCP checksum
+        tcp_len = len(tcp_header_temp) + len(chunk)
+        pseudo = struct.pack('!4s4sBBH',
+            socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
+            0, socket.IPPROTO_TCP, tcp_len
+        )
+        tcp_checksum = checksum(pseudo + tcp_header_temp + chunk)
 
-            # Build pseudo-header and calculate TCP checksum
-            tcp_len = len(tcp_header_temp) + len(chunk)
-            pseudo = struct.pack('!4s4sBBH',
-                socket.inet_aton(src_ip), socket.inet_aton(dest_ip),
-                0, socket.IPPROTO_TCP, tcp_len
-            )
-            tcp_checksum = checksum(pseudo + tcp_header_temp + chunk)
+        # 4. Build final TCP header with calculated checksum
+        tcp_header = struct.pack('!HHLLBBHHH',
+            src_port, dst_port, chunk_seq, ack_seq,
+            offset_res, current_flags, window, tcp_checksum, urg_ptr
+        )
 
-            # Build final TCP header with calculated checksum
-            tcp_header = struct.pack('!HHLLBBHHH',
-                src_port, dst_port, chunk_seq, ack_seq,
-                offset_res, current_flags, DEFAULT_ADVERTISED_WINDOW, tcp_checksum, urg_ptr
-            )
+        # 5. Build IP header and assemble full packet (IP + TCP + Payload)
+        ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(chunk))
+        full_packet = ip_header + tcp_header + chunk
 
-            # Build IP header and assemble full packet (IP + TCP + Payload)
-            ip_header = build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(tcp_header) + len(chunk))
-            full_packet = ip_header + tcp_header + chunk
+        # 6. Transmit packet
+        print(f"[Streap_raw] send_tcp_data_segment: seq={chunk_seq}, ack_seq={ack_seq}, chunk_len={len(chunk)}, flags=0x{current_flags:02x}")
+        s.sendto(full_packet, (dest_ip, 0))
 
-            # Transmit packet
-            print(f"[Streap_raw] send_tcp_data_segment: seq={chunk_seq}, ack_seq={ack_seq}, chunk_len={len(chunk)}, peer_rwnd={peer_rwnd}, in_flight={in_flight + len(chunk)}, flags=0x{current_flags:02x}")
-            s.sendto(full_packet, (dest_ip, 0))
+        # 7. Track in unacknowledged queue for reliable retransmission
+        if len(chunk) > 0:
+            enqueue_unacked_packet(client_key, chunk_seq, len(chunk), full_packet)
 
-            # Track in unacknowledged queue for reliable retransmission
-            if len(chunk) > 0:
-                enqueue_unacked_packet(client_key, chunk_seq, len(chunk), full_packet)
-
-            current_seq += len(chunk)
-            bytes_sent_total += len(chunk)
-
-        elif remaining_payload and usable_window == 0:
-            print(f"[Streap_raw] send_tcp_data_segment: Flow control pause: peer_rwnd={peer_rwnd}, in_flight={in_flight}. Waiting for ACK...")
-
-        # 3. Check for ACKs from client (advances window and evicts unacked queue)
-        try:
-            poll_timeout = 0.05 if (remaining_payload and usable_window > 0) else 0.2
-            packet, addr = packet_queue.get(timeout=poll_timeout)
-            ihl = (packet[0] & 0x0F) * 4
-            tcp_packet = packet[ihl:]
-            if len(tcp_packet) >= 20:
-                tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
-                pkt_src_port, pkt_dest_port, pkt_seq, pkt_ack, flags = tcph[0], tcph[1], tcph[2], tcph[3], tcph[5]
-                pkt_rwnd = tcph[6]
-                if pkt_src_port == dst_port and pkt_dest_port == src_port:
-                    ack_flag = (flags & 0x10) >> 4
-                    if ack_flag:
-                        print(f"[Streap_raw] send_tcp_data_segment: Received ACK={pkt_ack}, updated rwnd={pkt_rwnd}")
-                        acknowledge_packets(client_key, pkt_ack)
-                        with connections_lock:
-                            if client_key in connections:
-                                connections[client_key] = connections[client_key]._replace(
-                                    rwnd=pkt_rwnd,
-                                    server_seq=max(connections[client_key].server_seq, pkt_ack),
-                                    last_activity=time.time()
-                                )
-        except queue.Empty:
-            pass
-
-        # 4. RTO timer: Retransmit any unacked segments that exceeded RTO_TIMEOUT (1.0s)
-        check_and_retransmit(s, client_key, dest_ip)
-
-        # 5. Check if all sent data has been acknowledged
-        if not remaining_payload and get_in_flight_bytes(client_key) == 0:
-            print(f"[Streap_raw] send_tcp_data_segment: All {bytes_sent_total} bytes successfully sent and acknowledged.")
+        bytes_sent_total += len(chunk)
+        if is_last_chunk:
             break
-
-        # 6. Check if max retries exceeded
-        with unacked_lock:
-            if client_key in unacked_queues and any(pkt["retries"] >= MAX_RETRIES for pkt in unacked_queues[client_key]):
-                print(f"[Streap_raw] send_tcp_data_segment: Max retries exceeded for {client_key}, aborting transmission.")
-                break
 
     return bytes_sent_total
 
@@ -527,6 +500,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
     """
     # Start packet dispatcher for this port
     start_packet_dispatcher(s, listen_port)
+    # Start background retransmission timer thread
+    start_retransmission_thread(s)
     
     # Get actual source IP for sending packets
     if listen_ip == "0.0.0.0":
