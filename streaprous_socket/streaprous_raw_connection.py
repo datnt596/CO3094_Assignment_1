@@ -183,6 +183,16 @@ def get_in_flight_bytes(client_key):
 def check_and_retransmit(s, client_key, dest_ip, rto=RTO_TIMEOUT):
     """Check the unacked queue and retransmit packets that have exceeded the RTO timer."""
     now = time.time()
+    with unacked_lock:
+        q = unacked_queues.get(client_key)
+        due = bool(q) and any(now - p["timestamp"] >= rto for p in q)
+    if not due:
+        return 0
+
+    # ACK may already be waiting in the queue but nobody read it yet
+    # (eg. httpadapter sleeps after send) -> read those first, else we retransmit for nothing
+    _drain_acks(s, client_key)
+
     retransmitted = 0
     give_up = False
     with unacked_lock:
@@ -460,6 +470,20 @@ def _wait_for_ack(s, client_key, packet_queue, client_port, listen_port, timeout
         with pending_lock:
             pending_packets.setdefault(client_key, deque()).append((packet, addr))
     return moved
+
+
+def _drain_acks(s, client_key):
+    """Read everything already waiting in the connection queue (no blocking).
+    Same handling as _wait_for_ack, data/FIN/RST still end up in pending_packets."""
+    with connections_lock:
+        session = connections.get(client_key)
+    if session is None:
+        return
+    packet_queue = get_packet_queue(client_key)
+    for _ in range(100):
+        if packet_queue.empty():
+            break
+        _wait_for_ack(s, client_key, packet_queue, session.client_port, session.server_port, timeout=0.01)
 
 
 def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload):
@@ -1008,6 +1032,10 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 deadline = time.time() + 2.0
                 while time.time() < deadline:
                     check_and_retransmit(s, client_key, client_ip)
+                    if get_in_flight_bytes(client_key) == 0:
+                        # FIN got acked (ACK may have been read by the RTO check)
+                        print(f"[Streap_raw] run_conn_recv: Server FIN acked by {client_ip}:{client_port}, connection CLOSED")
+                        break
                     try:
                         pkt, _ = _next_packet(client_key, packet_queue, 0.3)
                         ihl = (pkt[0] & 0x0F) * 4
@@ -1248,6 +1276,12 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
     while time.time() < deadline:
         # Check RTO for FIN segment
         check_and_retransmit(s, client_key, client_ip)
+        if not fin_acked and get_in_flight_bytes(client_key) == 0:
+            # our FIN left the unacked queue -> it was acked (maybe read by the RTO check)
+            fin_acked = True
+        if fin_acked and peer_fin_received:
+            print(f"[Streap_raw] close_connection: 4-way termination handshake completed successfully for {client_ip}:{client_port}")
+            break
 
         try:
             packet, addr = _next_packet(client_key, packet_queue, 0.3)
