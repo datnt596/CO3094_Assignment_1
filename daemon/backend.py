@@ -58,8 +58,11 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_recv,
     run_conn_send,
     close_connection,
+    clean_expired_connections,
+    connections,
     DEFAULT_INTERFACE_NAME
 )
+# from streaprous_socket.streaprous_raw_connection import clean_expired_connections, connections
 
 import selectors
 sel = selectors.DefaultSelector()
@@ -67,6 +70,11 @@ sel = selectors.DefaultSelector()
 mode_async = "callback"
 #mode_async = "coroutine"
 mode_async = "threading"
+
+# luu danh sach thread va state ket noi cua client
+client_threads = []
+client_states = {}
+
 
 def handle_client(ip, port, conn, addr, routes):
     """
@@ -79,10 +87,29 @@ def handle_client(ip, port, conn, addr, routes):
     :param routes (dict): Dictionary of route handlers.
     """
     print("[Backend] Invoke handle_client accepted connection from {}".format(addr))
+    # print("str: {}".format(ip))
+    # print("lengthSring {}". format(len(ip)))
+    # print("int {}".format(port))
+    # print("[socket] {}".format(conn))
+    # print("tuple {}".format(addr))
+    # print("dict {}".format(routes))
+    
+    if conn is None:
+        # print("[Backend] Debug: conn is None in handle_client for {}".format(addr))
+        client_states[addr] = "DISCONNECTED"
+        return
+    else:
+        client_states[addr] = "CONNECTED"
+        # print("[Backend] Debug: client {} state is CONNECTED".format(addr))
+
     daemon = HttpAdapter(ip, port, conn, addr, routes)
 
     # Handle client
     daemon.handle_client(conn, addr, routes)
+
+    client_states[addr] = "CLOSED"
+
+    # print("[Backend] Debug: finished handle_client for {}".format(addr))
 
 
 # Callback for handling new client (itself run in sync mode)
@@ -95,11 +122,21 @@ def handle_client_callback(server, ip, port,conn, addr, routes):
     :param routes (dict): Dictionary of route handlers.
     """
     print("[Backend] Invoke handle_client_callback accepted connection from {}".format(addr))
+    if conn is None:
+        # print("[Backend] Debug: callback conn is None for {}".format(addr))
+        client_states[addr] = "DISCONNECTED"
+        return
+    else:
+        client_states[addr] = "CONNECTED"
 
     daemon = HttpAdapter(ip, port, conn, addr, routes)
 
     # Handle client
     daemon.handle_client(conn, addr, routes)
+
+    client_states[addr] = "CLOSED"
+
+    # print("[Backend] Debug: finished handle_client_callback for {}".format(addr))
 
 
 # Handle client using streaprous raw connection
@@ -112,6 +149,21 @@ def handle_client_raw(server, conn_info, routes):
     :param routes (dict): Dictionary of route handlers.
     """
     print("[Backend] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
+    if server is None or conn_info is None:
+        # print("[Backend] Debug: server or conn_info is None in handle_client_raw")
+        return
+
+    # check trang thai handshake truoc khi xu ly raw connection
+    client_key = (conn_info.client_ip, conn_info.client_port)
+    if conn_info.state == "ESTABLISHED":
+        client_states[client_key] = "ESTABLISHED"
+        # print("[Backend] Debug: raw client {} state = ESTABLISHED".format(client_key))
+
+    else:
+        # print("[Backend] Debug: raw client {} not ESTABLISHED, closing".format(client_key))
+        client_states[client_key] = "DISCONNECTED"
+        close_connection(server, conn_info)
+        return
     
     # Create HttpAdapter with connection info
     daemon = HttpAdapter(
@@ -129,6 +181,16 @@ def handle_client_raw(server, conn_info, routes):
     # Handle client using raw connection
     daemon.handle_client_raw(server, conn_info, routes)
 
+    # neu client ngat ket noi dot ngot lam handle_client_raw return -> close
+
+    if client_key in connections:
+        # print("[Backend] Debug: cleanup leftover raw connection for {}".format(client_key))
+        close_connection(server, conn_info)
+        client_states[client_key] = "DISCONNECTED"
+    else:
+        client_states[client_key] = "CLOSED"
+        # print("[Backend] Debug: raw connection {} closed normal".format(client_key))
+
 
 # Coroutine async/await for handling new client
 async def handle_client_coroutine(reader, writer):
@@ -144,6 +206,16 @@ async def handle_client_coroutine(reader, writer):
 
     # Handle client in asynchronous mode
     while True:
+        if reader is None or writer is None:
+            break
+        if reader.at_eof():
+            # print("[Backend] Debug: coroutine client {} disconnected".format(addr))
+            client_states[addr] = "DISCONNECTED"
+            writer.close()
+            break
+        else:
+            client_states[addr] = "CONNECTED"
+
         daemon = HttpAdapter(None, None, None, None, None)
         await daemon.handle_client_coroutine(reader, writer)
 
@@ -188,7 +260,10 @@ def run_backend(ip, port, routes, interface=None):
     is_localhost = (ip == "127.0.0.1" or ip == "::1" or ip.startswith("127.") or ip == "localhost")
     
     if is_localhost:
-        raise ValueError("Invalid localhost address")
+        # raise ValueError("Invalid localhost address")
+        # ?
+        # print("[Backend] Debug: localhost detected, switch to run_backend_standard")
+        run_backend_standard(ip, port, routes)
         return
 
     # Auto-detect interface if not provided
@@ -210,6 +285,14 @@ def run_backend(ip, port, routes, interface=None):
                   isCoFunc += "**ASYNC** "
                print("   + ('{}', '{}'): {}{}".format(key[0], key[1], isCoFunc, str(value)))
 
+        # chay thread ngam don cac connection raw bi timeout
+        cleaner_thread = threading.Thread(
+            target=clean_expired_connections,
+            daemon=True
+        )
+        cleaner_thread.start()
+        # print("[Backend] Debug: started clean_expired_connections background thread")
+
         # Main accept loop using streaprous raw connection
         while True:
             # Accept connection using raw socket handshake
@@ -227,6 +310,23 @@ def run_backend(ip, port, routes, interface=None):
                 daemon=True
             )
             client_thread.start()
+
+            client_key = (conn_info.client_ip, conn_info.client_port)
+            client_states[client_key] = "CONNECTED"
+
+            # loc lai list thread dang active
+            alive_threads = []
+            for t in client_threads:
+                if t.is_alive():
+                    alive_threads.append(t)
+                else:
+                    # print("[Backend] Debug: raw thread {} finished".format(t.name))
+                    pass
+            client_threads.clear()
+            for t in alive_threads:
+                client_threads.append(t)
+            client_threads.append(client_thread)
+            # print("[Backend] Debug: active raw client threads = {}".format(len(client_threads)))
 
     except socket.error as e:
       print("Socket error: {}".format(e))
@@ -277,6 +377,16 @@ def run_backend_standard(ip, port, routes):
             # Accept connection
             conn, addr = server.accept()
             print("[Backend] Accepted connection from {}:{}".format(addr[0], addr[1]))
+            if conn is None:
+                # print("[Backend] Debug: accept returned None conn")
+                continue
+            else:
+                client_states[addr] = "CONNECTED"
+
+            if mode_async == "callback":
+                # print("[Backend] Debug: run callback mode for {}".format(addr))
+                handle_client_callback(server, ip, port, conn, addr, routes)
+                continue
             
             # Handle client in a separate thread
             client_thread = threading.Thread(
@@ -285,6 +395,19 @@ def run_backend_standard(ip, port, routes):
                 daemon=True
             )
             client_thread.start()
+
+            alive_threads = []
+            for t in client_threads:
+                if t.is_alive():
+                    alive_threads.append(t)
+                else:
+                    # print("[Backend] Debug: standard thread {} finished".format(t.name))
+                    pass
+            client_threads.clear()
+            for t in alive_threads:
+                client_threads.append(t)
+            client_threads.append(client_thread)
+            # print("[Backend] Debug: active standard client threads = {}".format(len(client_threads)))
 
     except socket.error as e:
       print("Socket error: {}".format(e))
@@ -300,5 +423,5 @@ def create_backend(ip, port, routes={}, interface=None):
     :param routes (dict, optional): Dictionary of route handlers. Defaults to empty dict.
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
-
+    
     run_backend(ip, port, routes, interface)
