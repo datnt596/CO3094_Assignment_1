@@ -1,50 +1,39 @@
 # StreapRous - Stream-based Webapp Routing for Course CO3093/CO3094
 
-Webapp Routing Framework with streaming-based socket HTTP server for HCMC University of Technology Course CO3093/CO3094.
+Webapp Routing Framework with streaming-based raw TCP socket HTTP server for HCMUT Course CO3093/CO3094.
 
-## Run http server backend - must be sudo Linux due to the socket raw capture
+## Prerequisites (Linux / WSL2 for Raw Sockets)
 ```bash
-python start_backend 192.168.56.x 9000
+sudo apt update
+sudo apt install -y python3 python3-pip net-tools iptables curl
+pip3 install netifaces cryptography
 ```
 
-## Run http server proxy - must be sudo Linux due to the socket raw 
-
+## 1. Run Backend HTTP Server (Raw Socket Mode on Linux)
 ```bash
-python start_proxy 192.168.56.x 9000 
+sudo python3 start_backend.py --server-ip <LINUX_IP> --server-port 9000
+curl -v http://<LINUX_IP>:9000/
+```
+*(Localhost `127.0.0.1` automatically runs in standard socket mode so Windows/local dev works without `sudo`.)*
+
+## 2. Run StreapRous Collaboration WebApp & Connect Clients
+```bash
+# Localhost (browser test):
+python3 start_sampleapp.py --server-ip 127.0.0.1 --server-port 2026
+
+# Linux Raw Socket mode:
+sudo python3 start_sampleapp.py --server-ip <LINUX_IP> --server-port 2026
+```
+Open `http://127.0.0.1:2026/` (or `http://<LINUX_IP>:2026/` in Raw Socket mode) in multiple browser tabs and log in using the built-in accounts: `alice / 1234`, `bob / 1234`, or `admin / 1234`.
+
+## 3. Run Reverse Proxy (Round-Robin Load Balancing)
+```bash
+python3 start_backend.py --server-ip 127.0.0.1 --server-port 9001
+python3 start_backend.py --server-ip 127.0.0.1 --server-port 9002
+python3 start_proxy.py --server-ip 127.0.0.1 --server-port 8080
+curl -H "Host: app2.local" http://127.0.0.1:8080/
 ```
 
-## Run http webapp StreapRous
-```python
-#    Entry point for launching the server. This block parses command-line
-#    arguments to determine the server's IP address and port.
-#    :arg --server-ip (str): IP address to bind the server (default: 127.0.0.1).
-#    :arg --server-port (int): Port number to bind the server (default: 9000).
-    parser = argparse.ArgumentParser(prog='Proxy', description='', epilog='Proxy daemon')
-    parser.add_argument('--server-ip', default='0.0.0.0')
-    parser.add_argument('--server-port', type=int, default=PROXY_PORT)
-
-    args = parser.parse_args()
-    ip = args.server_ip
-    port = args.server_port
-
-# From start_proxy.py
-from daemon import create_proxy
-
-routes = parse_virtual_hosts("config/proxy.conf")
-create_proxy(ip, port, routes)
-
-# From start_backend.py
-from daemon import create_backend
-
-create_backend(ip, port)
-
-# From start_sampleapp.py
-from daemon.streaprous import StreapRous
-
-# Prepare and launch the RESTful application
-app.prepare_address(ip, port)
-app.run()
-```
 ## License
 
-See [LICENSE](LICENSE) — educational use only for CO3093/CO3094.
+See [LICENSE](LICENSE) - educational use only for CO3093/CO3094.

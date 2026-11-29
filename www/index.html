@@ -1,16 +1,243 @@
-<!doctype html>
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
-    <title>bksysnet@hcmut welcome</title>
-
+  <meta charset="UTF-8">
+  <title>StreApRous Chat</title>
 </head>
-
 <body>
-<div>
-    <h1>bksysnet@hcmut  Domain</h1>
-    <p>This domain is for use in illustrative examples in documents.
+  <h2>StreApRous Client</h2>
+  <p>Status: <span id="status">Offline</span></p>
+  <hr>
+
+  <div id="loginBox">
+    <h3>Login</h3>
+    <p>
+      Username: <input type="text" id="user"><br><br>
+      Password: <input type="password" id="pass"><br><br>
+      <button onclick="login()">Login</button>
+      <span id="loginErr" style="color:red;"></span>
     </p>
-  
-</div>
+  </div>
+
+  <div id="appBox" style="display:none;">
+    <p>
+      Logged in as: <b id="me"></b>
+      <button onclick="logout()">Logout</button>
+    </p>
+    <hr>
+
+    <h3>Active Users</h3>
+    <ul id="users"></ul>
+
+    <h3>Messages (To: <span id="target">ALL</span>)</h3>
+    <div id="messages" style="border:1px solid #999; width:520px; height:240px; overflow-y:auto; padding:6px;"></div>
+    <p>
+      Message: <input type="text" id="msg" size="40" onkeydown="if(event.key==='Enter')sendMsg()">
+      <button onclick="sendMsg()">Send</button>
+    </p>
+
+    <p>
+      File: <input type="file" id="file">
+      <button onclick="uploadFile()">Upload</button><br><br>
+      <progress id="prog" value="0" max="100" style="width:260px;"></progress>
+      <span id="fileMsg"></span>
+    </p>
+  </div>
+
+  <script>
+    var CHUNK_SIZE = 32768;
+    var me = "";
+    var target = "ALL";
+    var since = 0;
+    var timer = null;
+    var hbTimer = null;
+
+    function showApp(username) {
+      me = username;
+      since = 0;
+      document.getElementById("me").textContent = username;
+      document.getElementById("messages").innerHTML = "";
+      document.getElementById("loginBox").style.display = "none";
+      document.getElementById("appBox").style.display = "block";
+      document.getElementById("status").textContent = "Online";
+      loadPeers();
+      loadMessages();
+      if (timer) clearInterval(timer);
+      if (hbTimer) clearInterval(hbTimer);
+      timer = setInterval(function () { loadPeers(); loadMessages(); }, 2000);
+      hbTimer = setInterval(function () {
+        fetch("/submit-info", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({p2p_port: 0})
+        });
+      }, 15000);
+    }
+
+    function showLogin() {
+      me = "";
+      if (timer) clearInterval(timer);
+      if (hbTimer) clearInterval(hbTimer);
+      document.getElementById("loginBox").style.display = "block";
+      document.getElementById("appBox").style.display = "none";
+      document.getElementById("status").textContent = "Offline";
+    }
+
+    async function login() {
+      var u = document.getElementById("user").value.trim();
+      var p = document.getElementById("pass").value;
+      document.getElementById("loginErr").textContent = "";
+      var res = await fetch("/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({username: u, password: p})
+      });
+      var data = await res.json();
+      if (!res.ok) {
+        document.getElementById("loginErr").textContent = data.error || "Login failed";
+        return;
+      }
+      showApp(data.username);
+    }
+
+    async function logout() {
+      await fetch("/logout", {method: "POST"});
+      showLogin();
+    }
+
+    function setTarget(u) {
+      target = u;
+      document.getElementById("target").textContent = u;
+    }
+
+    async function loadPeers() {
+      if (!me) return;
+      try {
+        var res = await fetch("/get-list");
+        if (!res.ok) return;
+        var data = await res.json();
+        document.getElementById("status").textContent = "Online";
+        var ul = document.getElementById("users");
+        ul.innerHTML = '<li><a href="#" onclick="setTarget(\'ALL\');return false;">ALL (Global)</a></li>';
+        var peers = data.peers || [];
+        for (var i = 0; i < peers.length; i++) {
+          var p = peers[i];
+          var li = document.createElement("li");
+          if (p.username === me) {
+            li.textContent = p.username + " (you) [" + p.ip + ":" + p.port + "]";
+          } else {
+            var a = document.createElement("a");
+            a.href = "#";
+            a.textContent = p.username + " [" + p.ip + ":" + p.port + "]";
+            a.onclick = (function (name) {
+              return function () { setTarget(name); return false; };
+            })(p.username);
+            li.appendChild(a);
+          }
+          ul.appendChild(li);
+        }
+      } catch (e) {
+        document.getElementById("status").textContent = "Offline";
+      }
+    }
+
+    async function loadMessages() {
+      if (!me) return;
+      try {
+        var res = await fetch("/messages?since=" + since);
+        if (!res.ok) return;
+        var data = await res.json();
+        var box = document.getElementById("messages");
+        var msgs = data.messages || [];
+        for (var i = 0; i < msgs.length; i++) {
+          var m = msgs[i];
+          if (m.id > since) since = m.id;
+          var p = document.createElement("div");
+          var tag = m.to === "ALL" ? "[Global]" : "[Private -> " + m.to + "]";
+          p.textContent = tag + " " + m.sender + ": " + m.text + " ";
+          if (m.file_id && m.filename) {
+            var a = document.createElement("a");
+            a.href = "/download-file?file_id=" + encodeURIComponent(m.file_id);
+            a.textContent = "[Download " + m.filename + "]";
+            p.appendChild(a);
+          }
+          box.appendChild(p);
+          box.scrollTop = box.scrollHeight;
+        }
+      } catch (e) {}
+    }
+
+    async function sendMsg() {
+      var input = document.getElementById("msg");
+      var text = input.value.trim();
+      if (!text) return;
+      var url = target === "ALL" ? "/broadcast-peer" : "/send-peer";
+      var payload = target === "ALL" ? {text: text} : {to: target, text: text};
+      var res = await fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        input.value = "";
+        loadMessages();
+      }
+    }
+
+    function toBase64(buf) {
+      var bytes = new Uint8Array(buf);
+      var out = "";
+      for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+      return btoa(out);
+    }
+
+    async function uploadFile() {
+      var input = document.getElementById("file");
+      var prog = document.getElementById("prog");
+      var msg = document.getElementById("fileMsg");
+      if (!input.files.length) return;
+
+      var file = input.files[0];
+      var buf = await file.arrayBuffer();
+      var total = Math.max(1, Math.ceil(buf.byteLength / CHUNK_SIZE));
+      var fid = Date.now() + "_" + Math.floor(Math.random() * 10000);
+
+      for (var i = 0; i < total; i++) {
+        var part = buf.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        var res = await fetch("/upload-chunk", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            file_id: fid,
+            filename: file.name,
+            to: target,
+            chunk_index: i,
+            total_chunks: total,
+            data_b64: toBase64(part)
+          })
+        });
+        var data = await res.json();
+        if (!res.ok) {
+          msg.textContent = data.error || "Upload error";
+          return;
+        }
+        var pct = Math.round(((i + 1) / total) * 100);
+        prog.value = pct;
+        msg.textContent = data.status === "complete" ? "Done (" + pct + "%)" : pct + "%";
+      }
+      input.value = "";
+      loadMessages();
+    }
+
+    window.onload = async function () {
+      try {
+        var res = await fetch("/get-list");
+        if (res.ok) {
+          var data = await res.json();
+          showApp(data.user);
+        }
+      } catch (e) {}
+    };
+  </script>
 </body>
 </html>

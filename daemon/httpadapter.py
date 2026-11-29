@@ -25,6 +25,8 @@ from .response import Response
 from .dictionary import CaseInsensitiveDict
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import time
 
@@ -34,6 +36,61 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_send,
     close_connection
 )
+
+try:
+    from cryptography.fernet import Fernet as _Fernet
+except ImportError:
+    _Fernet = None
+
+_KEY = hashlib.sha256(b"streaprous-co3094-key").digest()
+_FERNET = _Fernet(base64.urlsafe_b64encode(_KEY)) if _Fernet else None
+_REASONS = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 500: "Internal Server Error"}
+
+
+def encrypt_data(data: bytes) -> bytes:
+    """Encrypt bytes using cryptography.fernet.Fernet (passthrough if unavailable)."""
+    raw = data if isinstance(data, bytes) else str(data).encode("utf-8")
+    if _FERNET is not None:
+        return _FERNET.encrypt(raw)
+    return raw
+
+
+def decrypt_data(token: bytes) -> bytes:
+    """Decrypt bytes created by encrypt_data()."""
+    raw_tok = token if isinstance(token, bytes) else str(token).encode("utf-8")
+    if _FERNET is not None:
+        return _FERNET.decrypt(raw_tok)
+    return raw_tok
+
+
+def _read_full_request(recv_fn) -> bytes:
+    """Read HTTP headers and full Content-Length body using recv_fn()."""
+    buf = b""
+    while b"\r\n\r\n" not in buf and b"\n\n" not in buf:
+        chunk = recv_fn()
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > 65536:
+            break
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in buf else (b"\n\n" if b"\n\n" in buf else None)
+    if sep is None:
+        return buf
+    hdr, body = buf.split(sep, 1)
+    cl = 0
+    for line in hdr.decode("latin-1", errors="replace").splitlines()[1:]:
+        if line.lower().startswith("content-length:"):
+            try:
+                cl = max(0, min(20 * 1024 * 1024, int(line.split(":", 1)[1].strip())))
+            except ValueError:
+                cl = 0
+            break
+    while len(body) < cl:
+        chunk = recv_fn()
+        if not chunk:
+            break
+        body += chunk
+    return hdr + sep + body
 
 class HttpAdapter:
     """
@@ -99,6 +156,44 @@ class HttpAdapter:
         #: raw socket for streaprous communication
         self.raw_socket = None
 
+    def _handle_request(self, raw_data, routes):
+        """Parse request, invoke route handler or serve static file."""
+        req = self.request
+        resp = self.response
+        req.prepare(raw_data.decode("utf-8", errors="replace"), routes)
+        if not req.method:
+            return resp.build_dynamic({"error": "Bad Request"}, 400, "Bad Request")
+
+        if self.connaddr:
+            req.headers["x-client-ip"] = str(self.connaddr[0])
+            req.headers["x-client-port"] = str(self.connaddr[1])
+
+        try:
+            if req.hook:
+                res = asyncio.run(req.hook(req.headers, req.body)) if inspect.iscoroutinefunction(req.hook) else req.hook(req.headers, req.body)
+                if isinstance(res, bytes) and res.startswith(b"HTTP/1."):
+                    response = res
+                elif isinstance(res, tuple) and len(res) == 3:
+                    st, payload, extra = res
+                    ct = "application/json"
+                    for k, v in (extra or {}).items():
+                        if k.lower() == "content-type":
+                            ct = v
+                            break
+                    response = resp.build_dynamic(payload, st, _REASONS.get(st, "OK"), ct, extra)
+                elif isinstance(res, tuple) and len(res) == 2:
+                    st, payload = res
+                    response = resp.build_dynamic(payload, st, _REASONS.get(st, "OK"))
+                else:
+                    response = resp.build_dynamic(res)
+            else:
+                response = resp.build_response(req)
+        except Exception as e:
+            print("[HttpAdapter] Error building response: {}".format(e))
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+
+        return response
+
     def handle_client(self, conn, addr, routes):
         """
         Handle an incoming client connection.
@@ -111,38 +206,14 @@ class HttpAdapter:
         :param addr (tuple): The client's address.
         :param routes (dict): The route mapping for dispatching requests.
         """
-
-        # Connection handler.
         self.conn = conn
-        # Connection address.
         self.connaddr = addr
-        # Request handler
-        req = self.request
-        # Response handler
-        resp = self.response
-
-        # Handle the request
-        msg = conn.recv(1024).decode()
-        req.prepare(msg, routes)
         print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
-        # Handle request hook
-        response = b""
-        try:
-            if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
-            else:
-                # Build response
-                response = resp.build_response(req)
-        except Exception as e:
-            print("[HttpAdapter] Error building response: {}".format(e))
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
-
-        #print("[HttpAdapter] Response content {}".format(response))
-        conn.sendall(response)
+        raw_data = _read_full_request(lambda: conn.recv(4096))
+        if raw_data:
+            response = self._handle_request(raw_data, routes)
+            conn.sendall(response)
         conn.close()
 
     def handle_client_raw(self, raw_socket, conn_info, routes):
@@ -157,45 +228,21 @@ class HttpAdapter:
         :param conn_info (conn_struct): The connection info for the client.
         :param routes (dict): The route mapping for dispatching requests.
         """
-        # Request handler
-        req = self.request
-        # Response handler
-        resp = self.response
-
+        self.raw_socket = raw_socket
+        self.conn_info = conn_info
+        self.connaddr = (conn_info.client_ip, conn_info.client_port)
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
-        # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
-        
+        data = _read_full_request(lambda: run_conn_recv(raw_socket, conn_info, timeout=15.0))
         if not data:
             print("[HttpAdapter] No data received or connection closed")
+            close_connection(raw_socket, conn_info)
             return
 
-        # Prepare request
-        msg = data.decode("utf-8")
-        req.prepare(msg, routes)
-        
-        # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
-        
-        # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
+        response = self._handle_request(data, routes)
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        # Send response packet
         run_conn_send(raw_socket, conn_info, response)
-        
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(5.0)
-        
-        # Close connection with FIN packet
+        time.sleep(0.05)
         close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
@@ -205,39 +252,21 @@ class HttpAdapter:
         This method reads the request from the socket, prepares the request object,
         invokes the appropriate route handler if available, builds the response,
         and sends it back to the client.
-
-        :param conn (socket): The client socket connection.
-        :param addr (tuple): The client's address.
-        :param routes (dict): The route mapping for dispatching requests.
         """
-        # Request handler
-        req = self.request
-        # Response handler
-        resp = self.response
-
-        print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
         addr = writer.get_extra_info("peername")
+        self.connaddr = addr
+        print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
 
-        # TODO Handle the request asynchronously
-        msg = await reader.read(1024)
-
-
-        req.prepare(msg.decode("utf-8"), routes={})
-
-        # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
-
-        # Build response
-        #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
-        response = resp.build_response(req)
+        msg = await reader.read(65536)
+        if not msg:
+            writer.close()
+            return
+        response = self._handle_request(msg, self.routes or {})
 
         # Send all the response asynchronously
         writer.write(response)
         await writer.drain()
+        writer.close()
 
     @property
     def extract_cookies(self, req, resp):

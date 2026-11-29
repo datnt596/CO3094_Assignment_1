@@ -54,17 +54,20 @@ class StreapRous:
         self.routes = {}
         self.ip = None
         self.port = None
+        self.interface = None
         return
 
-    def prepare_address(self, ip, port):
+    def prepare_address(self, ip, port, interface=None):
         """
         Configure the IP address and port for the backend server.
 
         :param ip (str): The IP address to bind the server.
         :param port (str): The port number to listen on.
+        :param interface (str): Optional network interface name.
         """
         self.ip = ip
         self.port = port
+        self.interface = interface
 
     def route(self, path, methods=['GET']):
         """
@@ -112,5 +115,5 @@ class StreapRous:
             print("Rous app need to preapre address"
                   "by calling app.prepare_address(ip,port)")
 
-        create_backend(self.ip, self.port, self.routes)
+        create_backend(self.ip, self.port, self.routes, self.interface)
         

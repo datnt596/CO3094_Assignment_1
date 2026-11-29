@@ -124,14 +124,14 @@ def setup_rst_block(ip, port):
             "pfctl", "-a", "com.apple/250.RawSocketBlock", "-f", "-"
         ], input=f"block drop out proto tcp from any to any port {port} flags R/R\n".encode(), check=False)
     else:
-        subprocess.run([
-            "iptables",
-            "-A", "OUTPUT",
-            "-p", "tcp",
+        rule = [
+            "OUTPUT", "-p", "tcp",
             "--sport", str(port),
             "--tcp-flags", "RST", "RST",
             "-j", "DROP"
-        ], check=False)
+        ]
+        if subprocess.run(["iptables", "-C"] + rule, capture_output=True, check=False).returncode != 0:
+            subprocess.run(["iptables", "-A"] + rule, check=False)
 
 
 def parse_arguments():

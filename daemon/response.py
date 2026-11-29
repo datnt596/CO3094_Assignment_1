@@ -21,6 +21,7 @@ based on incoming requests.
 The current version supports MIME type detection, content loading and header formatting
 """
 import datetime
+import json
 import os
 import mimetypes
 from .dictionary import CaseInsensitiveDict
@@ -130,6 +131,8 @@ class Response():
         """
 
         try:
+            if path and path.endswith('.js'):
+                return 'application/javascript'
             mime_type, _ = mimetypes.guess_type(path)
         except Exception:
             return 'application/octet-stream'
@@ -159,30 +162,19 @@ class Response():
         print("[Response] Processing main_type={} sub_type={}".format(main_type,sub_type))
         if main_type == 'text':
             self.headers['Content-Type']='text/{}'.format(sub_type)
-            if sub_type == 'plain' or sub_type == 'css':
-                base_dir = BASE_DIR+"static/"
-            elif sub_type == 'html':
+            if sub_type == 'html':
                 base_dir = BASE_DIR+"www/"
             else:
-                handle_text_other(sub_type)
+                base_dir = BASE_DIR+"static/"
         elif main_type == 'image':
             base_dir = BASE_DIR+"static/"
             self.headers['Content-Type']='image/{}'.format(sub_type)
         elif main_type == 'application':
-            base_dir = BASE_DIR+"apps/"
+            if sub_type in ('javascript', 'x-javascript'):
+                base_dir = BASE_DIR+"static/"
+            else:
+                base_dir = BASE_DIR+"apps/"
             self.headers['Content-Type']='application/{}'.format(sub_type)
-        #
-        #  TODO: process other mime_type
-        #        application/xml       
-        #        application/zip
-        #        ...
-        #        text/csv
-        #        text/xml
-        #        ...
-        #        video/mp4 
-        #        video/mpeg
-        #        ...
-        #
         else:
             raise ValueError("Invalid MEME type: main_type={} sub_type={}".format(main_type,sub_type))
 
@@ -199,13 +191,13 @@ class Response():
         :rtype tuple: (int, bytes) representing content length and content data.
         """
 
-        filepath = os.path.join(base_dir, path.lstrip('/'))
+        rel_path = path.lstrip('/')
+        if os.path.basename(base_dir.rstrip('/\\')) == 'static' and rel_path.startswith('static/'):
+            rel_path = rel_path[len('static/'):]
+
+        filepath = os.path.join(base_dir, rel_path)
 
         print("[Response] Serving the object at location {}".format(filepath))
-            #
-            #  TODO: implement the step of fetch the object file
-            #        store in the return value of content
-            #
         try:
             with open(filepath, "rb") as f:
                content = f.read()
@@ -215,7 +207,7 @@ class Response():
         return len(content), content
 
 
-    def build_response_header(self, request):
+    def build_response_header(self, request=None):
         """
         Constructs the HTTP response headers based on the class:`Request <Request>
         and internal attributes.
@@ -229,22 +221,28 @@ class Response():
             self._content = b""
         
         content_length = len(self._content)
+        status_code = self.status_code or 200
+        reason = self.reason or "OK"
         
         # Build response headers (not request headers!)
         headers = {
             "Cache-Control": "no-cache",
             "Content-Type": "{}".format(self.headers.get('Content-Type', 'text/html')),
             "Content-Length": "{}".format(content_length),
-            "Date": "{}".format(datetime.datetime.utcnow().strftime("%a, %d %b %Y %H:%M:%S GMT")),
+            "Date": "{}".format(datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")),
             "Connection": "close",
             "Server": "Streaprous/1.0",
         }
         
         # Build HTTP response header string
-        status_line = "HTTP/1.1 200 OK\r\n"
+        status_line = "HTTP/1.1 {} {}\r\n".format(status_code, reason)
         header_lines = []
         for key, value in headers.items():
             header_lines.append("{}: {}".format(key, value))
+        skip_keys = {k.lower() for k in headers}
+        for key, value in (self.headers or {}).items():
+            if key.lower() not in skip_keys:
+                header_lines.append("{}: {}".format(key, value))
         header_str = status_line + "\r\n".join(header_lines) + "\r\n\r\n"
         
         return header_str.encode('utf-8')
@@ -269,6 +267,24 @@ class Response():
             ).encode('utf-8')
 
 
+    def build_dynamic(self, content, status=200, reason="OK", content_type="application/json", extra_headers=None):
+        """Constructs an HTTP response for dynamic JSON or binary route output."""
+        if isinstance(content, (dict, list)):
+            body = json.dumps(content).encode('utf-8')
+        elif isinstance(content, str):
+            body = content.encode('utf-8')
+        else:
+            body = content or b""
+        self.status_code = status
+        self.reason = reason
+        self.headers = {"Content-Type": content_type}
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.headers[k] = v
+        self._content = body
+        return self.build_response_header() + body
+
+
     def build_response(self, request, envelop_content=None):
         """
         Builds a full HTTP response including headers and content based on the request.
@@ -277,9 +293,14 @@ class Response():
 
         :rtype bytes: complete HTTP response using prepared headers and content.
         """
+        if not request or not request.path:
+            return self.build_notfound()
         print("[Response] Start build response with req {}".format(request))
 
         path = request.path
+        self.status_code = 200
+        self.reason = "OK"
+        self.headers = {}
 
         mime_type = self.get_mime_type(path)
         print("[Response] {} path {} mime_type {}".format(request.method, request.path, mime_type))
@@ -289,15 +310,11 @@ class Response():
         #If HTML, parse and serve embedded objects
         if path.endswith('.html') or mime_type == 'text/html':
             base_dir = self.prepare_content_type(mime_type = 'text/html')
-        elif mime_type == 'text/css':
-            base_dir = self.prepare_content_type(mime_type = 'text/css')
+        elif mime_type in ('text/css', 'text/plain', 'application/javascript', 'text/javascript') or mime_type.startswith('image/'):
+            base_dir = self.prepare_content_type(mime_type = mime_type)
         elif mime_type == 'application/json' or mime_type == 'application/octet-stream':
             base_dir = self.prepare_content_type(mime_type = 'application/json')
             envelop_content = ""
-
-        #
-        # TODO: add support objects
-        #
         else:
             return self.build_notfound()
 
